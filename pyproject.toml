@@ -1,0 +1,27 @@
+[project]
+name = "causal-vlm-counterfactuals"
+version = "0.1.0"
+description = "Interactive counterfactual VLM robustness sandbox for Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "torchvision",
+    "mlx-vlm",
+    "transformers",
+    "gradio",
+    "scikit-learn",
+    "scipy",
+    "numpy",
+    "pillow",
+    "tqdm",
+    "matplotlib",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
