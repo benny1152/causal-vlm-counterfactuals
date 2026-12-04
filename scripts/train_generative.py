@@ -19,12 +19,7 @@ from src.models.scene_blender import (
     make_jittered_composite,
     paste_crop_into_scene,
 )
-
-
-def get_device() -> torch.device:
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+from src.utils import get_device
 
 
 def parse_args() -> argparse.Namespace:
@@ -81,6 +76,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Resume VAE and blender training from existing checkpoints if present.",
     )
+    parser.add_argument(
+        "--no-aux-heads",
+        action="store_true",
+        help="Disable auxiliary attribute heads (aux_weight=0.0) for unsupervised beta-VAE.",
+    )
     return parser.parse_args()
 
 
@@ -91,6 +91,7 @@ def train_vae(
     lr: float,
     checkpoint_path: Path,
     resume: bool = False,
+    aux_weight: float = 0.2,
 ) -> ObjectSlotBVAE:
     model = ObjectSlotBVAE(latent_dim=32, beta=4.0).to(device)
     if resume and checkpoint_path.exists():
@@ -109,7 +110,7 @@ def train_vae(
             crops = crops.to(device)
             batch_labels = {k: v.to(device) for k, v in labels.items()}
             optimizer.zero_grad()
-            loss, metrics = model.compute_loss(crops, batch_labels)
+            loss, metrics = model.compute_loss(crops, batch_labels, aux_weight=aux_weight)
             loss.backward()
             optimizer.step()
             total_loss += metrics["loss"]
@@ -276,6 +277,7 @@ def main() -> None:
             args.lr,
             vae_ckpt_path,
             resume=args.resume,
+            aux_weight=0.0 if args.no_aux_heads else 0.2,
         )
     blender = train_blender(
         loader,

@@ -1,14 +1,14 @@
 [project]
 name = "causal-vlm-counterfactuals"
 version = "0.1.0"
-description = "Interactive counterfactual VLM robustness sandbox for Apple Silicon"
+description = "Interactive counterfactual VLM robustness sandbox"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "torch",
     "torchvision",
-    "mlx-vlm",
     "transformers",
+    "accelerate",
     "gradio",
     "scikit-learn",
     "scipy",
@@ -16,6 +16,14 @@ dependencies = [
     "pillow",
     "tqdm",
     "matplotlib",
+    "plotly",
+    "opencv-python-headless",
+    "mlx-vlm; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.optional-dependencies]
+apple = [
+    "mlx-vlm",
 ]
 
 [build-system]
