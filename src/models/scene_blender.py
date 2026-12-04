@@ -9,6 +9,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from src.models.object_vae import sobel_edge_l1
+
 
 def _conv_block(in_ch: int, out_ch: int) -> nn.Sequential:
     return nn.Sequential(
@@ -161,4 +163,6 @@ class SceneCompositorUNet(nn.Module):
         diff = torch.abs(composited - target_scene) * dilated_mask
         denom = dilated_mask.sum() * 3.0 + 1e-6
         l1_loss = diff.sum() / denom
-        return l1_loss, {"l1": float(l1_loss.item())}
+        edge_l1 = sobel_edge_l1(composited, target_scene, dilated_mask)
+        total_loss = l1_loss + 0.25 * edge_l1
+        return total_loss, {"l1": float(l1_loss.item()), "edge_l1": float(edge_l1.item())}

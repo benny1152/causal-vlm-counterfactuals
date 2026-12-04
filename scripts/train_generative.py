@@ -76,6 +76,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Load existing checkpoints/object_vae.pt instead of retraining the VAE.",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume VAE and blender training from existing checkpoints if present.",
+    )
     return parser.parse_args()
 
 
@@ -85,10 +90,17 @@ def train_vae(
     epochs: int,
     lr: float,
     checkpoint_path: Path,
+    resume: bool = False,
 ) -> ObjectSlotBVAE:
     model = ObjectSlotBVAE(latent_dim=32, beta=4.0).to(device)
+    if resume and checkpoint_path.exists():
+        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
+        model.load_state_dict(ckpt["model_state_dict"])
+        print(f"[VAE] Resumed from {checkpoint_path}")
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
 
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
@@ -108,16 +120,14 @@ def train_vae(
             f"[VAE] Epoch {epoch}/{epochs} | "
             f"loss={total_loss / n_batches:.4f} recon={total_recon / n_batches:.4f}"
         )
-
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "model_state_dict": model.state_dict(),
-            "latent_dim": model.latent_dim,
-            "beta": model.beta,
-        },
-        checkpoint_path,
-    )
+        torch.save(
+            {
+                "model_state_dict": model.state_dict(),
+                "latent_dim": model.latent_dim,
+                "beta": model.beta,
+            },
+            checkpoint_path,
+        )
     return model
 
 
@@ -127,8 +137,14 @@ def train_blender(
     epochs: int,
     lr: float,
     checkpoint_path: Path,
+    resume: bool = False,
 ) -> SceneCompositorUNet:
     model = SceneCompositorUNet(base_channels=32, dilation_kernel=25).to(device)
+    if resume and checkpoint_path.exists():
+        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
+        model.load_state_dict(ckpt["model_state_dict"])
+        print(f"[Blender] Resumed from {checkpoint_path}")
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
 
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -259,6 +275,7 @@ def main() -> None:
             vae_epochs,
             args.lr,
             vae_ckpt_path,
+            resume=args.resume,
         )
     blender = train_blender(
         loader,
@@ -266,6 +283,7 @@ def main() -> None:
         blender_epochs,
         args.lr,
         args.checkpoint_dir / "scene_blender.pt",
+        resume=args.resume,
     )
     save_recon_grid(
         vae,

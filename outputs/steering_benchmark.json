@@ -1,0 +1,94 @@
+{
+  "num_objects": 200,
+  "target_colors": [
+    "red",
+    "cyan"
+  ],
+  "alphas": [
+    0.0,
+    0.125,
+    0.25,
+    0.375,
+    0.5,
+    0.625,
+    0.75,
+    0.875,
+    1.0
+  ],
+  "naive": {
+    "flip_accuracy_by_alpha": [
+      0.0,
+      0.0,
+      0.01,
+      0.385,
+      0.925,
+      0.99,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "shape_leakage_by_alpha": [
+      0.19,
+      0.295,
+      0.43,
+      0.665,
+      0.91,
+      0.98,
+      0.995,
+      0.995,
+      1.0
+    ],
+    "material_leakage_by_alpha": [
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015
+    ],
+    "final_flip_accuracy": 1.0,
+    "final_shape_leakage": 1.0,
+    "final_material_leakage": 0.015
+  },
+  "causal": {
+    "flip_accuracy_by_alpha": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.03,
+      0.245,
+      0.495,
+      0.72,
+      0.86
+    ],
+    "shape_leakage_by_alpha": [
+      0.19,
+      0.195,
+      0.205,
+      0.21,
+      0.215,
+      0.23,
+      0.24,
+      0.25,
+      0.275
+    ],
+    "material_leakage_by_alpha": [
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.01,
+      0.01,
+      0.01,
+      0.01
+    ],
+    "final_flip_accuracy": 0.86,
+    "final_shape_leakage": 0.275,
+    "final_material_leakage": 0.01
+  }
+}

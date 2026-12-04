@@ -9,6 +9,34 @@ import torch.nn.functional as F
 from src.data.clevr_dataset import COLORS, MATERIALS, SHAPES
 
 
+def sobel_edge_l1(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute depthwise Sobel gradient L1 loss, optionally restricted to mask."""
+    kx = torch.tensor(
+        [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+        device=pred.device,
+        dtype=pred.dtype,
+    ).view(1, 1, 3, 3).repeat(3, 1, 1, 1)
+    ky = torch.tensor(
+        [[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]],
+        device=pred.device,
+        dtype=pred.dtype,
+    ).view(1, 1, 3, 3).repeat(3, 1, 1, 1)
+
+    gx_pred = F.conv2d(pred, kx, padding=1, groups=3)
+    gy_pred = F.conv2d(pred, ky, padding=1, groups=3)
+    gx_tgt = F.conv2d(target, kx, padding=1, groups=3)
+    gy_tgt = F.conv2d(target, ky, padding=1, groups=3)
+    diff = (gx_pred - gx_tgt).abs() + (gy_pred - gy_tgt).abs()
+
+    if mask is not None:
+        return (diff * mask).sum() / (mask.sum() * 3.0 + 1e-6)
+    return diff.mean()
+
+
 class ObjectSlotBVAE(nn.Module):
     """Beta-VAE with auxiliary linear classification heads on latent mu."""
 
@@ -102,7 +130,8 @@ class ObjectSlotBVAE(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, float]]:
         recon, mu, logvar, logits = self.forward(x)
 
-        recon_loss = F.l1_loss(recon, x) + 0.5 * F.mse_loss(recon, x)
+        edge_l1 = sobel_edge_l1(recon, x)
+        recon_loss = F.l1_loss(recon, x) + 0.5 * F.mse_loss(recon, x) + 0.25 * edge_l1
         kl_per_dim = -0.5 * (1.0 + logvar - mu.pow(2) - logvar.exp())
         kl_loss = kl_per_dim.sum(dim=1).mean() / x[0].numel()
 
