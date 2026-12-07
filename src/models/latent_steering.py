@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from PIL import Image
+from scipy.stats import gaussian_kde
 from torch.utils.data import DataLoader, Subset
 from torchvision.transforms import functional as TF
 
@@ -21,6 +22,7 @@ from src.data.clevr_dataset import (
 )
 from src.models.object_vae import ObjectSlotBVAE
 from src.models.scene_blender import SceneCompositorUNet, paste_crop_into_scene
+from src.utils import get_device
 
 ATTR_CLASSES = {
     "color": COLORS,
@@ -98,8 +100,9 @@ def fit_steering_vectors(
                 d_naive = z_mat[pos_mask].mean(axis=0) - z_mat[neg_mask].mean(axis=0)
             else:
                 d_naive = np.zeros(latent_dim, dtype=np.float64)
-            u_naive = d_naive / (np.linalg.norm(d_naive) + 1e-8)
-            naive_dirs[attr].append(torch.tensor(u_naive, dtype=torch.float32))
+            norm_naive = float(np.linalg.norm(d_naive))
+            u_naive = d_naive / (norm_naive + 1e-8)
+            naive_dirs[attr].append(torch.tensor(d_naive, dtype=torch.float32))
             coord_naive = (
                 float(np.quantile(z_mat[pos_mask] @ u_naive, target_quantile))
                 if pos_mask.any()
@@ -134,13 +137,10 @@ def fit_steering_vectors(
             w_raw = whiten_raw[attr][cls_idx]
             w_orth = w_raw - q_other @ (q_other.T @ w_raw)
             u_causal = w_orth / (np.linalg.norm(w_orth) + 1e-8)
-            causal_dirs[attr].append(torch.tensor(u_causal, dtype=torch.float32))
-            coord_causal = (
-                float(np.quantile(z_mat[pos_mask] @ u_causal, target_quantile))
-                if pos_mask.any()
-                else 0.0
-            )
-            target_coords["causal"][attr].append(coord_causal)
+            norm_naive = float(torch.linalg.norm(naive_dirs[attr][cls_idx]).item())
+            w_causal_matched = u_causal * norm_naive
+            causal_dirs[attr].append(torch.tensor(w_causal_matched, dtype=torch.float32))
+            target_coords["causal"][attr].append(target_coords["naive"][attr][cls_idx])
 
     return {"naive": naive_dirs, "causal": causal_dirs}, target_coords
 
@@ -179,7 +179,7 @@ class LatentSteerer:
         max_fit_samples: int | None = None,
     ) -> LatentSteerer:
         if device is None:
-            device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+            device = get_device()
 
         v_ckpt = torch.load(vae_ckpt, map_location=device, weights_only=True)
         vae = ObjectSlotBVAE(
@@ -261,7 +261,8 @@ class LatentSteerer:
             if isinstance(target_class, str)
             else int(target_class)
         )
-        u = self.directions[mode][target_attr][cls_id]
+        w = self.directions[mode][target_attr][cls_id]
+        u = w / (torch.linalg.norm(w) + 1e-8)
         target_coord = self.target_coords[mode][target_attr][cls_id]
         delta = step_scale * (target_coord - torch.dot(z_orig, u))
 
@@ -280,3 +281,221 @@ class LatentSteerer:
             "crops": crops_batch.cpu(),
             "scenes": composited_batch.cpu(),
         }
+
+    def steer_multi_attribute(
+        self,
+        z_orig: torch.Tensor,
+        target_color: str | int | None = None,
+        target_shape: str | int | None = None,
+        target_material: str | int | None = None,
+        mode: str = "causal",
+        alpha: float = 1.0,
+        step_scale: float = 2.5,
+    ) -> torch.Tensor:
+        """Steer a single latent z_orig along any combination of target attributes."""
+        z = z_orig.to(self.device).clone()
+        targets = (
+            ("color", target_color),
+            ("shape", target_shape),
+            ("material", target_material),
+        )
+        for attr, target_cls in targets:
+            if target_cls is None:
+                continue
+            cls_id = (
+                ATTR_TO_ID[attr][target_cls]
+                if isinstance(target_cls, str)
+                else int(target_cls)
+            )
+            w = self.directions[mode][attr][cls_id]
+            u = w / (torch.linalg.norm(w) + 1e-8)
+            target_coord = self.target_coords[mode][attr][cls_id]
+            delta = step_scale * (target_coord - torch.dot(z, u))
+            z = z + float(alpha) * delta * u
+        return z
+
+    @torch.no_grad()
+    def generate_multi_attribute_edit(
+        self,
+        scene_img: Image.Image | torch.Tensor,
+        bbox: tuple[int, int, int, int] | list[int],
+        mask: torch.Tensor | None = None,
+        target_color: str | int | None = None,
+        target_shape: str | int | None = None,
+        target_material: str | int | None = None,
+        mode: str = "causal",
+        alpha: float = 1.0,
+        step_scale: float = 2.5,
+    ) -> dict[str, torch.Tensor]:
+        """Encode, apply multi-attribute steering, decode, and blend into scene."""
+        if isinstance(scene_img, Image.Image):
+            scene_pil = scene_img.convert("RGB").resize((224, 224), Image.Resampling.BICUBIC)
+            scene_t = TF.to_tensor(scene_pil).unsqueeze(0).to(self.device)
+        else:
+            scene_t = scene_img.to(self.device)
+            if scene_t.dim() == 3:
+                scene_t = scene_t.unsqueeze(0)
+            scene_pil = TF.to_pil_image(scene_t[0].cpu().clamp(0.0, 1.0))
+
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        if mask is None:
+            mask_t = torch.zeros((1, 1, 224, 224), dtype=torch.float32, device=self.device)
+            mask_t[:, :, y1:y2, x1:x2] = 1.0
+        else:
+            mask_t = mask.to(self.device)
+            if mask_t.dim() == 3:
+                mask_t = mask_t.unsqueeze(0)
+
+        crop_pil = scene_pil.crop((x1, y1, x2, y2)).resize((64, 64), Image.Resampling.BICUBIC)
+        crop_t = TF.to_tensor(crop_pil).unsqueeze(0).to(self.device)
+        z_orig = self.vae.encode(crop_t)[0]
+
+        z_edit = self.steer_multi_attribute(
+            z_orig,
+            target_color=target_color,
+            target_shape=target_shape,
+            target_material=target_material,
+            mode=mode,
+            alpha=alpha,
+            step_scale=step_scale,
+        )
+        crop_edit = self.vae.decode(z_edit.unsqueeze(0))
+        pasted = paste_crop_into_scene(scene_t, crop_edit, mask_t)
+        composited, _ = self.blender(pasted, mask_t)
+
+        return {
+            "latent": z_edit.cpu(),
+            "crop": crop_edit[0].cpu(),
+            "scene": composited[0].cpu(),
+        }
+
+
+class SemanticManifoldProjector:
+    """Orthonormal 2D semantic manifold projection, KDE density, and latent inversion."""
+
+    def __init__(
+        self,
+        directions: dict[str, dict[str, list[torch.Tensor]]],
+        z_ref: np.ndarray,
+        labels_ref: dict[str, np.ndarray],
+    ) -> None:
+        self.directions = {
+            mode: {
+                attr: [v.detach().cpu().numpy().astype(np.float64) for v in vecs]
+                for attr, vecs in attr_map.items()
+            }
+            for mode, attr_map in directions.items()
+        }
+        self.z_ref = np.asarray(z_ref, dtype=np.float64)
+        self.labels_ref = labels_ref
+
+    def _axis_vector(
+        self,
+        axis: str,
+        target_class: str | int | None,
+        mode: str,
+    ) -> np.ndarray:
+        if target_class is not None:
+            cls_id = (
+                ATTR_TO_ID[axis][target_class]
+                if isinstance(target_class, str)
+                else int(target_class)
+            )
+            return self.directions[mode][axis][cls_id].copy()
+
+        mat = np.stack(self.directions[mode][axis], axis=0)
+        _, _, vt = np.linalg.svd(mat, full_matrices=False)
+        return vt[0]
+
+    def build_basis(
+        self,
+        x_axis: str = "color",
+        y_axis: str = "shape",
+        x_class: str | int | None = None,
+        y_class: str | int | None = None,
+        mode: str = "causal",
+    ) -> np.ndarray:
+        """Construct an orthonormal (2, latent_dim) basis B for (x_axis, y_axis)."""
+        v1 = self._axis_vector(x_axis, x_class, mode)
+        v2 = self._axis_vector(y_axis, y_class, mode)
+
+        b1 = v1 / (np.linalg.norm(v1) + 1e-8)
+        v2_orth = v2 - float(np.dot(v2, b1)) * b1
+        norm2 = float(np.linalg.norm(v2_orth))
+        if norm2 < 1e-6:
+            mat = np.stack(self.directions[mode][y_axis], axis=0)
+            _, _, vt = np.linalg.svd(mat, full_matrices=False)
+            v2_orth = vt[1] - float(np.dot(vt[1], b1)) * b1
+            norm2 = float(np.linalg.norm(v2_orth))
+
+        b2 = v2_orth / (norm2 + 1e-8)
+        return np.stack([b1, b2], axis=0)
+
+    def build_attribute_plane(
+        self,
+        attr: str,
+        mode: str = "causal",
+    ) -> np.ndarray:
+        """Build an orthonormal 2D plane spanning all class directions of one attribute."""
+        mat = np.stack(self.directions[mode][attr], axis=0)
+        _, _, vt = np.linalg.svd(mat, full_matrices=False)
+        b1 = vt[0] / (np.linalg.norm(vt[0]) + 1e-8)
+        v2 = vt[1] - float(np.dot(vt[1], b1)) * b1
+        b2 = v2 / (np.linalg.norm(v2) + 1e-8)
+        return np.stack([b1, b2], axis=0)
+
+    def project(self, z: np.ndarray | torch.Tensor, basis: np.ndarray) -> np.ndarray:
+        arr = z.detach().cpu().numpy() if isinstance(z, torch.Tensor) else np.asarray(z)
+        return arr.astype(np.float64) @ basis.T
+
+    def compute_kde_density(
+        self,
+        basis: np.ndarray,
+        grid_size: int = 64,
+        max_points: int = 2000,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Project cached latents onto basis and evaluate a 2D KDE density grid."""
+        coords = self.project(self.z_ref, basis)
+        if len(coords) > max_points:
+            step = max(1, len(coords) // max_points)
+            sub = coords[::step][:max_points]
+        else:
+            sub = coords
+
+        pad_x = 0.1 * (sub[:, 0].max() - sub[:, 0].min() + 1e-6)
+        pad_y = 0.1 * (sub[:, 1].max() - sub[:, 1].min() + 1e-6)
+        xs = np.linspace(sub[:, 0].min() - pad_x, sub[:, 0].max() + pad_x, grid_size)
+        ys = np.linspace(sub[:, 1].min() - pad_y, sub[:, 1].max() + pad_y, grid_size)
+        xx, yy = np.meshgrid(xs, ys)
+
+        kde = gaussian_kde(sub.T)
+        density = kde(np.vstack([xx.ravel(), yy.ravel()])).reshape(xx.shape)
+        return coords, xx, yy, density
+
+    @torch.no_grad()
+    def invert_2d_to_latent(
+        self,
+        z0: torch.Tensor | np.ndarray,
+        u: float,
+        v: float,
+        basis: np.ndarray,
+        vae: ObjectSlotBVAE | None = None,
+        device: torch.device | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Move z0 to exact (u, v) along orthonormal basis B while preserving z_orth."""
+        z0_np = (
+            z0.detach().cpu().numpy().astype(np.float64)
+            if isinstance(z0, torch.Tensor)
+            else np.asarray(z0, dtype=np.float64)
+        )
+        uv0 = basis @ z0_np
+        z_orth = z0_np - (uv0[0] * basis[0] + uv0[1] * basis[1])
+        z_new_np = z_orth + float(u) * basis[0] + float(v) * basis[1]
+        z_new = torch.tensor(z_new_np, dtype=torch.float32)
+
+        if vae is None:
+            return z_new, None
+
+        target_dev = device if device is not None else next(vae.parameters()).device
+        crop = vae.decode(z_new.unsqueeze(0).to(target_dev))[0].cpu()
+        return z_new, crop

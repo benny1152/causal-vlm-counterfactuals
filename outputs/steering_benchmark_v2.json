@@ -1,0 +1,96 @@
+{
+  "eval_split": "data/processed/valA_index.json",
+  "oracle_ckpt": "checkpoints/attribute_oracle_v2.pt",
+  "num_objects": 200,
+  "target_colors": [
+    "red",
+    "cyan"
+  ],
+  "alphas": [
+    0.0,
+    0.125,
+    0.25,
+    0.375,
+    0.5,
+    0.625,
+    0.75,
+    0.875,
+    1.0
+  ],
+  "naive": {
+    "flip_accuracy_by_alpha": [
+      0.0,
+      0.005,
+      0.235,
+      0.73,
+      0.915,
+      0.995,
+      0.995,
+      0.995,
+      0.995
+    ],
+    "shape_leakage_by_alpha": [
+      0.045,
+      0.065,
+      0.24,
+      0.585,
+      0.84,
+      0.955,
+      0.97,
+      0.965,
+      0.97
+    ],
+    "material_leakage_by_alpha": [
+      0.065,
+      0.07,
+      0.07,
+      0.065,
+      0.07,
+      0.05,
+      0.04,
+      0.05,
+      0.06
+    ],
+    "final_flip_accuracy": 0.995,
+    "final_shape_leakage": 0.97,
+    "final_material_leakage": 0.06
+  },
+  "causal": {
+    "flip_accuracy_by_alpha": [
+      0.0,
+      0.0,
+      0.005,
+      0.015,
+      0.08,
+      0.285,
+      0.645,
+      0.82,
+      0.905
+    ],
+    "shape_leakage_by_alpha": [
+      0.045,
+      0.05,
+      0.05,
+      0.05,
+      0.07,
+      0.07,
+      0.105,
+      0.13,
+      0.165
+    ],
+    "material_leakage_by_alpha": [
+      0.065,
+      0.055,
+      0.055,
+      0.04,
+      0.045,
+      0.045,
+      0.035,
+      0.035,
+      0.035
+    ],
+    "final_flip_accuracy": 0.905,
+    "final_shape_leakage": 0.165,
+    "final_material_leakage": 0.035
+  }
+}

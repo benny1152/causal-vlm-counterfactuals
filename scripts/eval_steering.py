@@ -1,4 +1,4 @@
-"""Evaluate naive vs. causal latent steering on valB objects using AttributeOracle."""
+"""Evaluate naive vs. causal latent steering on Condition A cubes using AttributeOracle v2."""
 
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from src.data.clevr_dataset import COLOR_TO_ID, ObjectCropDataset
+from src.data.clevr_dataset import COLOR_TO_ID, COLORS, SHAPES, ObjectCropDataset
 from src.eval.attribute_oracle import load_oracle
 from src.models.latent_steering import LatentSteerer
+from src.utils import get_device
 
 TARGET_COLORS = ("red", "cyan")
+COND_A_CUBE_COLORS = ("gray", "blue", "brown", "yellow")
 
 
 def parse_args() -> argparse.Namespace:
@@ -27,10 +29,10 @@ def parse_args() -> argparse.Namespace:
         help="Path to trainA index JSON for fitting steering vectors.",
     )
     parser.add_argument(
-        "--valb-index",
+        "--eval-index",
         type=Path,
-        default=Path("data/processed/valB_index.json"),
-        help="Path to valB index JSON for counterfactual evaluation.",
+        default=Path("data/processed/valA_index.json"),
+        help="Path to valA index JSON for Condition A cube evaluation.",
     )
     parser.add_argument(
         "--vae-ckpt",
@@ -47,8 +49,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--oracle-ckpt",
         type=Path,
-        default=Path("checkpoints/attribute_oracle.pt"),
-        help="Path to trained AttributeOracle checkpoint.",
+        default=Path("checkpoints/attribute_oracle_v2.pt"),
+        help="Path to trained dual-branch AttributeOracle v2 checkpoint.",
     )
     parser.add_argument(
         "--steering-ckpt",
@@ -60,35 +62,26 @@ def parse_args() -> argparse.Namespace:
         "--num-objects",
         type=int,
         default=200,
-        help="Number of valB objects to evaluate.",
+        help="Number of Condition A cubes to evaluate.",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("outputs"),
-        help="Directory for steering_benchmark.json and steering_comparison.png.",
+        help="Directory for steering_benchmark_v2.json and naive_vs_causal_cubes.png.",
     )
     return parser.parse_args()
 
 
-def select_valb_indices(dataset: ObjectCropDataset, num_objects: int) -> list[int]:
+def select_cond_a_cubes(dataset: ObjectCropDataset, num_objects: int) -> list[int]:
     cube_indices = [
         idx
         for idx, sample in enumerate(dataset.samples)
-        if sample["shape"] == "cube" and sample["color"] not in TARGET_COLORS
+        if sample["shape"] == "cube" and sample["color"] in COND_A_CUBE_COLORS
     ]
     if len(cube_indices) >= num_objects:
         return cube_indices[:num_objects]
-
-    other_indices = [
-        idx
-        for idx, sample in enumerate(dataset.samples)
-        if idx not in set(cube_indices) and sample["color"] not in TARGET_COLORS
-    ]
-    combined = cube_indices + other_indices
-    if len(combined) >= num_objects:
-        return combined[:num_objects]
-    return list(range(min(num_objects, len(dataset))))
+    return cube_indices
 
 
 def plot_comparison(results: dict, output_path: Path) -> None:
@@ -108,7 +101,7 @@ def plot_comparison(results: dict, output_path: Path) -> None:
     axes[0].grid(alpha=0.3)
     axes[0].legend()
 
-    axes[1].set_title("Unintended Confounder Leakage (Shape Flip)")
+    axes[1].set_title("Grayscale Oracle Shape Leakage (Cube Flip)")
     axes[1].set_xlabel("Steering Strength (alpha)")
     axes[1].set_ylabel("Shape Change Rate")
     axes[1].set_ylim(-0.05, 1.05)
@@ -121,10 +114,47 @@ def plot_comparison(results: dict, output_path: Path) -> None:
     plt.close(fig)
 
 
+def plot_cube_strip(visual_rows: list[dict], output_path: Path) -> None:
+    """Save 5 cubes side-by-side under naive vs. causal at alpha=0.0, 0.5, 1.0."""
+    n_rows = len(visual_rows)
+    fig, axes = plt.subplots(n_rows, 6, figsize=(15, 2.7 * n_rows))
+    if n_rows == 1:
+        axes = np.expand_dims(axes, axis=0)
+
+    col_titles = [
+        "Naive a=0.0",
+        "Naive a=0.5",
+        "Naive a=1.0",
+        "Causal a=0.0",
+        "Causal a=0.5",
+        "Causal a=1.0",
+    ]
+    for col, title in enumerate(col_titles):
+        axes[0, col].set_title(title, fontsize=10, fontweight="bold")
+
+    for r, row in enumerate(visual_rows):
+        tiles = row["naive_tiles"] + row["causal_tiles"]
+        labels = row["naive_labels"] + row["causal_labels"]
+        for c, (tile, lbl) in enumerate(zip(tiles, labels)):
+            axes[r, c].imshow(tile)
+            axes[r, c].set_xlabel(lbl, fontsize=8)
+            axes[r, c].set_xticks([])
+            axes[r, c].set_yticks([])
+        axes[r, 0].set_ylabel(
+            f"{row['orig_color']} cube\n-> {row['target_color']}",
+            fontsize=9,
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150)
+    plt.close(fig)
+
+
 @torch.no_grad()
 def main() -> None:
     args = parse_args()
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    device = get_device()
 
     steerer = LatentSteerer.from_checkpoints(
         vae_ckpt=args.vae_ckpt,
@@ -134,8 +164,8 @@ def main() -> None:
         device=device,
     )
     oracle = load_oracle(args.oracle_ckpt, device)
-    dataset = ObjectCropDataset(args.valb_index)
-    selected = select_valb_indices(dataset, args.num_objects)
+    dataset = ObjectCropDataset(args.eval_index)
+    selected = select_cond_a_cubes(dataset, args.num_objects)
 
     alphas = np.linspace(0.0, 1.0, 9)
     n_alphas = len(alphas)
@@ -147,14 +177,22 @@ def main() -> None:
         }
         for mode in ("naive", "causal")
     }
+    visual_rows: list[dict] = []
+    vis_indices = (0, 4, 8)
 
-    for i, obj_idx in enumerate(tqdm(selected, desc="Evaluating steering")):
+    for i, obj_idx in enumerate(tqdm(selected, desc="Evaluating Condition A cubes")):
         _, context_t, mask_t, labels = dataset[obj_idx]
-        bbox = dataset.samples[obj_idx]["bbox"]
+        sample = dataset.samples[obj_idx]
+        bbox = sample["bbox"]
         target_color = TARGET_COLORS[i % len(TARGET_COLORS)]
         target_color_id = COLOR_TO_ID[target_color]
         orig_shape_id = labels["shape"]
         orig_material_id = labels["material"]
+
+        row_vis: dict[str, object] = {
+            "orig_color": sample["color"],
+            "target_color": target_color,
+        }
 
         for mode in ("naive", "causal"):
             traj = steerer.generate_counterfactual_trajectory(
@@ -175,8 +213,25 @@ def main() -> None:
             stats[mode]["shape_leaks"] += (pred_shape != orig_shape_id).astype(np.int64)
             stats[mode]["material_leaks"] += (pred_material != orig_material_id).astype(np.int64)
 
+            if i < 5:
+                tiles = [
+                    traj["crops"][k].permute(1, 2, 0).clamp(0.0, 1.0).numpy()
+                    for k in vis_indices
+                ]
+                tile_labels = [
+                    f"{COLORS[pred_color[k]]} {SHAPES[pred_shape[k]]}"
+                    for k in vis_indices
+                ]
+                row_vis[f"{mode}_tiles"] = tiles
+                row_vis[f"{mode}_labels"] = tile_labels
+
+        if i < 5:
+            visual_rows.append(row_vis)
+
     n_total = max(1, len(selected))
     results: dict[str, object] = {
+        "eval_split": str(args.eval_index),
+        "oracle_ckpt": str(args.oracle_ckpt),
         "num_objects": len(selected),
         "target_colors": list(TARGET_COLORS),
         "alphas": [float(a) for a in alphas],
@@ -199,13 +254,15 @@ def main() -> None:
         )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    json_path = args.output_dir / "steering_benchmark.json"
+    json_path = args.output_dir / "steering_benchmark_v2.json"
     with open(json_path, "w") as f:
         json.dump(results, f, indent=2)
 
-    png_path = args.output_dir / "steering_comparison.png"
-    plot_comparison(results, png_path)
-    print(f"Saved {json_path} and {png_path}")
+    comp_path = args.output_dir / "steering_comparison.png"
+    plot_comparison(results, comp_path)
+    strip_path = args.output_dir / "naive_vs_causal_cubes.png"
+    plot_cube_strip(visual_rows, strip_path)
+    print(f"Saved {json_path}, {comp_path}, and {strip_path}")
 
 
 if __name__ == "__main__":

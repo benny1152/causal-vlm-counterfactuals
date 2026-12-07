@@ -1,8 +1,8 @@
-data/*
+data/raw/
+data/processed/
+backups/
+checkpoints/
 *.pt
-*.jpg
-*.jpeg
-*.png
 
 
 # Byte-compiled / optimized / DLL files

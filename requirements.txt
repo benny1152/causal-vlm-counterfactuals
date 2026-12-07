@@ -1,0 +1,6 @@
+gradio==6.32.0
+plotly
+numpy
+pillow
+scipy
+scikit-learn
