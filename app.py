@@ -13,6 +13,13 @@ from PIL import Image, ImageDraw
 from plotly.subplots import make_subplots
 from scipy.stats import gaussian_kde
 
+if importlib.util.find_spec("spaces") is not None:
+    import spaces
+
+    @spaces.GPU
+    def _zerogpu_ready() -> None:
+        return None
+
 COLORS = ("blue", "brown", "cyan", "gray", "green", "purple", "red", "yellow")
 SHAPES = ("cube", "cylinder", "sphere")
 MATERIALS = ("metal", "rubber")
@@ -65,15 +72,18 @@ SHAPE_HEX = {
 }
 
 INTRO_MD = """
-### Why Does Naive Linear Steering Morph Cubes Into Cylinders?
-This is **not** artificially injected—it happens **out of the box** from training on **CLEVR-CoGenT Condition A (`trainA`)**, where color and shape are strongly correlated:
-- In `trainA`, **cubes** *only* appear in `{gray, blue, brown, yellow}` and **spheres** *only* appear in `{red, green, purple, cyan}` (cylinders appear in all 8 colors).
-- **Naive Linear Steering** computes the standard difference-of-means direction `mean(Z[red]) - mean(Z[not red])` in the VAE latent space. Because `trainA` has **zero red cubes**, the `red` mean vector naturally absorbs the `cylinder/sphere` geometry direction—causing **97.0% of cubes to morph into cylinders/spheres** when steered toward red or cyan.
-- **Causal / De-confounded Steering** applies covariance whitening (`inv(Cov(Z)) @ Cov(Z, y)`) followed by Gram-Schmidt orthogonalization against non-target attribute directions (shape & material), isolating pure color edits (**90.5% flip accuracy** with only **16.5% shape leakage** on a strictly grayscale shape oracle).
+### What Is This Sandbox?
+Standard Vision-Language Model (VLM) benchmarks evaluate models on static images, making it hard to tell whether a VLM genuinely perceives an object's attributes or relies on memorized dataset shortcuts. This sandbox lets you perform **surgical, object-level counterfactual edits** on [CLEVR-CoGenT](https://cs.stanford.edu/people/jcjohns/clevr/) scenes and watch how a VLM's predictions respond in real time.
 
-### How to Use
-- **Cached Demo Mode**: Instant playback across 10 showcase scenes (multiple clickable objects highlighted in cyan/green).
-- **Live Local Mode** (Apple Silicon): Edit multiple objects persistently, move/insert objects with shadow-aware Telea inpainting, click anywhere on the 2D Latent Manifold (switch to **Shape 2D Plane** or **Color 2D Plane** to explore all 3 shapes or all 8 colors!), and run custom VQA questions on live MLX VLMs.
+### Why Does Naive Linear Steering Morph Cubes Into Cylinders?
+This behavior is **not** artificially injected—it emerges naturally when an object-level generative model ($\beta$-VAE) is trained on **CLEVR-CoGenT Condition A (`trainA`)**, where color and shape are strictly confounded:
+- In `trainA`, **cubes** only appear in `{gray, blue, brown, yellow}`, **cylinders** only appear in `{red, green, purple, cyan}`, and **spheres** appear in all 8 colors.
+- **Naive Linear Steering** shifts an object's latent vector along the standard difference of class means ($\mu_{\text{red}} - \mu_{\text{not red}}$). Because `trainA` contains **zero red or cyan cubes**, that direction absorbs cylinder geometry—causing **97.0% of cubes to physically morph into cylinders** when steered toward `red` or `cyan`.
+- **Causal / De-confounded Steering** applies covariance whitening ($\Sigma_Z^{-1}\operatorname{Cov}(Z, y)$) followed by Gram-Schmidt orthogonalization against non-target attributes (shape & material), isolating pure color edits (**90.5% color-flip accuracy** with only **16.5% shape leakage**, verified by an unconfounded grayscale ResNet-18 shape oracle).
+
+### How to Use This App
+- **Cached Demo Mode (Default here on Hugging Face Spaces):** Instant zero-GPU playback across 10 curated scenes (38 pre-computed trajectories). Click any highlighted object (green = active, cyan = cached), toggle between **Causal** and **Naive** steering, drag the **Counterfactual Strength ($\alpha$)** slider (or click points on the 2D Latent Manifold), and open the bottom accordions to inspect the **VLM Decision Boundary Curve** and **Attribute Oracle** distributions.
+- **Live Local Mode (Run locally on Apple Silicon MLX or CUDA):** Unlocks real-time neural rendering and live VLM inference (`Qwen2.5-VL-3B` & `PaliGemma-3B`). Edit color, shape, and material simultaneously; relocate or insert new objects with shadow-aware Telea inpainting; click anywhere on the **2D Latent Manifold** (including **Shape 2D Plane** and **Color 2D Plane**) to invert coordinates into custom object blends; and test custom VQA questions on the fly.
 """
 
 CUSTOM_CSS = """
@@ -138,23 +148,20 @@ CUSTOM_CSS = """
     text-transform: none;
     letter-spacing: 0;
 }
-.tip:hover::after {
-    content: attr(data-tip);
-    position: absolute;
-    bottom: 135%;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 240px;
-    padding: 7px 9px;
+#floating-tip {
+    position: fixed;
+    display: none;
+    max-width: 280px;
+    padding: 8px 10px;
     border-radius: 8px;
     background: #0f172a;
     color: #f8fafc;
     border: 1px solid #475569;
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 400;
-    line-height: 1.35;
-    z-index: 9999;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    line-height: 1.4;
+    z-index: 10000;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
     pointer-events: none;
     white-space: normal;
 }
@@ -176,27 +183,111 @@ CUSTOM_CSS = """
 PLOTLY_CLICK_HEAD = """
 <script>
 (function() {
-  function bindManifoldClick() {
-    const plotEl = document.querySelector('#manifold-plot .js-plotly-plot');
-    if (!plotEl || plotEl.dataset.clickBound === '1') return;
-    if (typeof plotEl.on !== 'function') return;
-    plotEl.dataset.clickBound = '1';
-    plotEl.on('plotly_click', function(data) {
+  const WIDGET_TIPS = {
+    "mode-radio": "Cached Demo Mode plays back pre-computed trajectories with zero GPU. Live Local Mode runs the VAE, U-Net blender, and VLM live on your machine.",
+    "scene-dd": "Choose a CLEVR-CoGenT scene. 'valA' scenes contain Condition A cubes steered toward out-of-distribution red/cyan colors.",
+    "vlm-dd": "Select which Vision-Language Model's next-token Yes/No probabilities are displayed and probed.",
+    "steering-radio": "Causal uses covariance whitening + orthogonalization to change only the target attribute. Naive uses raw mean-difference, leaking correlated shapes.",
+    "vqa-template-dd": "Pick a structured visual question template or edit the question text directly when running in Live Local Mode.",
+    "question-box": "The binary prompt fed to the VLM alongside the counterfactual image. Editable in Live Local Mode.",
+    "run-vlm-btn": "Score the current counterfactual canvas against the active VQA question using the live VLM (requires Live Local Mode).",
+    "click-mode-radio": "Select Object picks an object on the canvas. Move and Insert work in Live Local Mode using shadow-aware Telea inpainting.",
+    "reset-btn": "Restore all objects in the current scene to their original positions, attributes, and alpha=0.0.",
+    "canvas-box": "Edited 224x224 scene. Green box = selected object; cyan boxes = other objects with cached trajectories. Click an object to inspect or edit it.",
+    "orig-box": "Unmodified ground-truth 224x224 CLEVR-CoGenT scene for direct side-by-side comparison.",
+    "crop-box": "Zoomed 64x64 view of the selected object crop decoded from the VAE before full-scene blending.",
+    "target-color-dd": "Target color for counterfactual steering. In Cached Demo Mode, choose from the pre-cached target colors shown in the top-left card.",
+    "target-shape-dd": "Target geometry (cube, cylinder, sphere) for simultaneous multi-attribute steering in Live Local Mode.",
+    "target-mat-dd": "Target surface finish (shiny metal vs. matte rubber) for multi-attribute steering in Live Local Mode.",
+    "alpha-slider": "Interpolation strength from 0.0 (original object) to 1.0 (full counterfactual edit). Watch the VLM probability flip as alpha increases.",
+    "dx-slider": "Horizontal shift in pixels relative to the object's original position (Live Local Mode).",
+    "dy-slider": "Vertical shift in pixels relative to the object's original position (Live Local Mode).",
+    "manifold-view-dd": "Choose which 2D projection of the 32D VAE latent space to visualize (Live Local Mode).",
+    "manifold-plot": "2D projection of object latents over a KDE density background. Click cached dots to snap alpha, or click anywhere in Live Mode to decode that point.",
+    "vlm-accordion": "Expand to see how P(Yes) evolves across alpha=0.0 to 1.0 and compare the Decision Flip Threshold (alpha*) between Causal and Naive steering.",
+    "oracle-accordion": "Expand to inspect the unconfounded ResNet-18 Oracle's full probability distribution over Shape (from grayscale) and Top-4 Colors (from RGB)."
+  };
+
+  function ensureFloatingTip() {
+    let el = document.getElementById("floating-tip");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "floating-tip";
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  function positionTip(tipEl, clientX, clientY) {
+    const pad = 12;
+    tipEl.style.display = "block";
+    const rect = tipEl.getBoundingClientRect();
+    let left = clientX + pad;
+    let top = clientY + pad;
+    if (left + rect.width > window.innerWidth - 8) {
+      left = Math.max(8, clientX - rect.width - pad);
+    }
+    if (top + rect.height > window.innerHeight - 8) {
+      top = Math.max(8, clientY - rect.height - pad);
+    }
+    tipEl.style.left = left + "px";
+    tipEl.style.top = top + "px";
+  }
+
+  function bindAll() {
+    const tipEl = ensureFloatingTip();
+
+    Object.entries(WIDGET_TIPS).forEach(([id, text]) => {
+      const root = document.getElementById(id);
+      if (!root || root.dataset.tipAttached === "1") return;
+      root.dataset.tipAttached = "1";
+      const headerTarget =
+        root.querySelector("label, .label-wrap, [data-testid='block-label'], button") || root;
+      headerTarget.setAttribute("data-tip", text);
+    });
+
+    if (!document.body.dataset.globalTipBound) {
+      document.body.dataset.globalTipBound = "1";
+      document.addEventListener("mousemove", function(e) {
+        const target = e.target && e.target.closest ? e.target.closest("[data-tip]") : null;
+        if (!target) {
+          tipEl.style.display = "none";
+          return;
+        }
+        const msg = target.getAttribute("data-tip");
+        if (!msg) {
+          tipEl.style.display = "none";
+          return;
+        }
+        tipEl.textContent = msg;
+        positionTip(tipEl, e.clientX, e.clientY);
+      });
+      document.addEventListener("mouseleave", function() {
+        tipEl.style.display = "none";
+      });
+    }
+
+    const plotEl = document.querySelector("#manifold-plot .js-plotly-plot");
+    if (!plotEl || plotEl.dataset.clickBound === "1") return;
+    if (typeof plotEl.on !== "function") return;
+    plotEl.dataset.clickBound = "1";
+    plotEl.on("plotly_click", function(data) {
       if (!data || !data.points || !data.points.length) return;
       const pt = data.points[0];
-      const input = document.querySelector('#manifold-click-box textarea, #manifold-click-box input');
+      const input = document.querySelector("#manifold-click-box textarea, #manifold-click-box input");
       if (!input) return;
       const payload = JSON.stringify({x: pt.x, y: pt.y, ts: Date.now()});
       const setter = Object.getOwnPropertyDescriptor(
-        input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,
-        'value'
+        input.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,
+        "value"
       ).set;
       setter.call(input, payload);
-      input.dispatchEvent(new Event('input', {bubbles: true}));
-      input.dispatchEvent(new Event('change', {bubbles: true}));
+      input.dispatchEvent(new Event("input", {bubbles: true}));
+      input.dispatchEvent(new Event("change", {bubbles: true}));
     });
   }
-  setInterval(bindManifoldClick, 500);
+
+  setInterval(bindAll, 500);
 })();
 </script>
 """
@@ -456,7 +547,7 @@ def _build_unified_card_html(
         <div class="kpi-box">
           <div class="kpi-label">Selected Object ({mode_note}) {t_obj}</div>
           <div class="kpi-val">
-            <span>{obj['orig_color']} {obj['orig_shape']} &rarr; <b>{pred_color} {pred_shape}</b> ({pred_mat})</span>
+            <span>{obj['orig_color']} {obj['orig_shape']} → <b>{pred_color} {pred_shape}</b> ({pred_mat})</span>
             <span style="color:var(--body-text-color-subdued);font-size:12px;">Center ({cx}, {cy})</span>
           </div>
         </div>
@@ -477,7 +568,7 @@ def _build_unified_card_html(
         <div class="kpi-box">
           <div class="kpi-label">Causal vs. Naive Gap {t_gap}</div>
           <div class="kpi-val">
-            <span>Causal &alpha;*=<b>{c_flip}</b> | Naive &alpha;*=<b>{n_flip}</b> | &Delta;P=<b>{gap:.3f}</b></span>
+            <span>Causal α*=<b>{c_flip}</b> | Naive α*=<b>{n_flip}</b> | ΔP=<b>{gap:.3f}</b></span>
           </div>
         </div>
       </div>
@@ -487,10 +578,12 @@ def _build_unified_card_html(
 
 def _build_glossary_html() -> str:
     items = [
-        ("Steering Method", "Causal uses covariance whitening + Gram-Schmidt orthogonalization to isolate one attribute. Naive uses raw difference-of-means, which absorbs Condition A's color-shape correlation."),
-        ("Counterfactual Strength (α)", "Interpolation strength from 0.0 (original object) to 1.0 (full norm-matched counterfactual edit)."),
-        ("Manifold Views", "Color vs. Shape shows 1D color vs. 1D shape confounding. Shape 2D Plane separates Cube / Cylinder / Sphere into 3 clusters. Color 2D Plane separates all 8 CLEVR colors."),
-        ("Canvas Click Modes", "Select clicks an object (cyan/green boxes are cached in Demo Mode). Move & Insert work in Live Local Mode with shadow-aware Telea inpainting."),
+        ("Execution Mode", "Cached Demo Mode plays back pre-rendered trajectories on CPU. Live Local Mode runs the VAE, U-Net blender, and VLM live on Apple Silicon or CUDA."),
+        ("Steering Method", "Causal applies covariance whitening + Gram-Schmidt orthogonalization to isolate one attribute. Naive uses raw mean-difference, absorbing Condition A's color-shape correlation."),
+        ("Strength (α) & α*", "α interpolates from 0.0 (original) to 1.0 (full edit). α* is the Decision Flip Threshold—the first α step where the VLM flips its Yes/No prediction."),
+        ("2D Latent Manifold", "Projects 32D object latents onto 2D. Click cached trajectory dots to snap α, or click anywhere in Live Local Mode to invert coordinates and decode that object blend."),
+        ("Canvas Click Modes", "Select clicks an object (green = active, cyan = cached). Move & Insert work in Live Local Mode using shadow-aware Telea inpainting."),
+        ("Bottom Plots", "Expand the two accordions below the manifold to inspect the full VLM probability curve across α and the unconfounded grayscale/RGB Oracle confidence bars."),
     ]
     spans = "".join(f"<span><b>{name}</b> {_tip(desc)}</span>" for name, desc in items)
     return f'<div class="glossary-bar"><span>Hover for guide:</span> {spans}</div>'
@@ -1283,21 +1376,25 @@ def build_app() -> gr.Blocks:
                     choices=["Cached Demo Mode", "Live Local Mode"],
                     value="Cached Demo Mode",
                     label="Execution Mode",
+                    elem_id="mode-radio",
                 )
                 scene_dropdown = gr.Dropdown(
                     choices=SCENE_LABELS,
                     value=default_scene,
                     label="Showcase Scene",
+                    elem_id="scene-dd",
                 )
                 vlm_dropdown = gr.Dropdown(
                     choices=list(VLM_OPTIONS.keys()),
                     value="Qwen2.5-VL-3B (4-bit)",
                     label="VLM Probe",
+                    elem_id="vlm-dd",
                 )
                 steering_radio = gr.Radio(
                     choices=list(STEERING_OPTIONS.keys()),
                     value="Causal / De-confounded",
                     label="Steering Method",
+                    elem_id="steering-radio",
                 )
 
         with gr.Row(equal_height=True):
@@ -1306,6 +1403,7 @@ def build_app() -> gr.Blocks:
                 value="Scene Default",
                 label="VQA Template",
                 scale=2,
+                elem_id="vqa-template-dd",
             )
             color2_dd = gr.Dropdown(
                 choices=list(COLORS),
@@ -1325,8 +1423,15 @@ def build_app() -> gr.Blocks:
                 value=default_q,
                 label="Active VQA Question (Editable in Live Mode)",
                 scale=4,
+                elem_id="question-box",
             )
-            run_vlm_btn = gr.Button("Run VLM (Live)", variant="primary", scale=1, elem_classes=["match-btn"])
+            run_vlm_btn = gr.Button(
+                "Run VLM (Live)",
+                variant="primary",
+                scale=1,
+                elem_classes=["match-btn"],
+                elem_id="run-vlm-btn",
+            )
 
         unified_card = gr.HTML()
         gr.HTML(_build_glossary_html())
@@ -1339,8 +1444,15 @@ def build_app() -> gr.Blocks:
                         value="Select Object",
                         label="Canvas Click Mode",
                         scale=4,
+                        elem_id="click-mode-radio",
                     )
-                    reset_btn = gr.Button("Reset Scene", variant="secondary", scale=1, elem_classes=["match-btn"])
+                    reset_btn = gr.Button(
+                        "Reset Scene",
+                        variant="secondary",
+                        scale=1,
+                        elem_classes=["match-btn"],
+                        elem_id="reset-btn",
+                    )
 
                 with gr.Row(equal_height=True):
                     canvas_img = gr.Image(
@@ -1348,18 +1460,21 @@ def build_app() -> gr.Blocks:
                         type="pil",
                         interactive=False,
                         height=224,
+                        elem_id="canvas-box",
                     )
                     orig_img = gr.Image(
                         label="Original Scene",
                         type="pil",
                         interactive=False,
                         height=224,
+                        elem_id="orig-box",
                     )
                     crop_img = gr.Image(
                         label="Zoomed 64x64 Crop",
                         type="pil",
                         interactive=False,
                         height=224,
+                        elem_id="crop-box",
                     )
 
                 with gr.Row(equal_height=True):
@@ -1367,16 +1482,19 @@ def build_app() -> gr.Blocks:
                         choices=["(Keep)"] + list(COLORS),
                         value=default_color,
                         label="Target Color",
+                        elem_id="target-color-dd",
                     )
                     target_shape_dd = gr.Dropdown(
                         choices=["(Keep)"] + list(SHAPES),
                         value="(Keep)",
                         label="Target Shape (Live)",
+                        elem_id="target-shape-dd",
                     )
                     target_mat_dd = gr.Dropdown(
                         choices=["(Keep)"] + list(MATERIALS),
                         value="(Keep)",
                         label="Target Material (Live)",
+                        elem_id="target-mat-dd",
                     )
 
                 alpha_slider = gr.Slider(
@@ -1385,6 +1503,7 @@ def build_app() -> gr.Blocks:
                     step=0.125,
                     value=0.0,
                     label="Counterfactual Strength (alpha)",
+                    elem_id="alpha-slider",
                 )
                 with gr.Row():
                     dx_slider = gr.Slider(
@@ -1393,6 +1512,7 @@ def build_app() -> gr.Blocks:
                         step=2,
                         value=0,
                         label="Delta X (Live — Relative to Canvas)",
+                        elem_id="dx-slider",
                     )
                     dy_slider = gr.Slider(
                         minimum=min_dy,
@@ -1400,6 +1520,7 @@ def build_app() -> gr.Blocks:
                         step=2,
                         value=0,
                         label="Delta Y (Live — Relative to Canvas)",
+                        elem_id="dy-slider",
                     )
 
             with gr.Column(scale=5):
@@ -1409,6 +1530,7 @@ def build_app() -> gr.Blocks:
                         value=MANIFOLD_VIEWS[0],
                         label="Manifold View (Live)",
                         scale=2,
+                        elem_id="manifold-view-dd",
                     )
                     x_axis_dd = gr.Dropdown(
                         choices=AXES_OPTIONS,
@@ -1430,10 +1552,10 @@ def build_app() -> gr.Blocks:
                     elem_id="manifold-plot",
                 )
 
-                with gr.Accordion("VLM Decision Boundary Curve", open=True):
+                with gr.Accordion("VLM Decision Boundary Curve", open=False, elem_id="vlm-accordion"):
                     vlm_plot = gr.Plot(label="P(Yes) vs. Counterfactual Strength (alpha)")
 
-                with gr.Accordion("Attribute Oracle Confidence Distribution", open=False):
+                with gr.Accordion("Attribute Oracle Confidence Distribution", open=False, elem_id="oracle-accordion"):
                     oracle_plot = gr.Plot(label="Grayscale Shape & RGB Top-4 Color Probabilities")
 
         render_inputs = [

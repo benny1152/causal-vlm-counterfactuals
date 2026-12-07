@@ -1,8 +1,8 @@
 ---
 title: Causal VLM Counterfactuals
 emoji: 🔬
-colorFrom: teal
-colorTo: slate
+colorFrom: blue
+colorTo: gray
 sdk: gradio
 sdk_version: 6.32.0
 python_version: "3.12"
