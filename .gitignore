@@ -3,8 +3,6 @@ data/processed/
 backups/
 checkpoints/
 *.pt
-outputs/*.png
-!outputs/naive_vs_causal_cubes.png
 
 
 # Byte-compiled / optimized / DLL files
